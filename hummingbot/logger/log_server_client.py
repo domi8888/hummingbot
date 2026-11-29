@@ -67,7 +67,7 @@ class LogServerClient(NetworkBase):
             loop = asyncio.get_event_loop()
             try:
                 async with aiohttp.ClientSession(loop=loop,
-                                                 connector=aiohttp.TCPConnector(verify_ssl=False)) as session:
+                                                 connector=aiohttp.TCPConnector(verify_ssl=True)) as session:
                     await self.consume_queue(session)
             except asyncio.CancelledError:
                 raise
@@ -88,7 +88,7 @@ class LogServerClient(NetworkBase):
         try:
             loop = asyncio.get_event_loop()
             async with aiohttp.ClientSession(loop=loop,
-                                             connector=aiohttp.TCPConnector(verify_ssl=False)) as session:
+                                             connector=aiohttp.TCPConnector(verify_ssl=True)) as session:
                 async with session.get(self.log_server_url) as resp:
                     if resp.status != 200:
                         raise Exception("Log proxy server is down.")

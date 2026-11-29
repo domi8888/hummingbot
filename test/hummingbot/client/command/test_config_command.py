@@ -70,7 +70,7 @@ class ConfigCommandTest(IsolatedAsyncioWrapperTestCase):
                            "    | ∟ mqtt_events                     | True                 |\n"
                            "    | ∟ mqtt_external_events            | True                 |\n"
                            "    | ∟ mqtt_autostart                  | False                |\n"
-                           "    | send_error_logs                   | True                 |\n"
+                           "    | send_error_logs                   | False                |\n"
                            "    | gateway                           |                      |\n"
                            "    | ∟ gateway_api_host                | localhost            |\n"
                            "    | ∟ gateway_api_port                | 15888                |\n"
