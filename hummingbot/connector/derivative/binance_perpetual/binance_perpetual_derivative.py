@@ -35,6 +35,24 @@ from hummingbot.core.web_assistant.web_assistants_factory import WebAssistantsFa
 bpm_logger = None
 
 
+def _optional_price(value: Any) -> Optional[Decimal]:
+    """A Binance price field, or None when the exchange sent nothing useful.
+
+    ``liquidationPrice`` is the string ``"0"`` when Binance has no liquidation
+    price for the row. Treating that as a real price would draw a liquidation
+    at zero.
+    """
+    if value is None or value == "":
+        return None
+    try:
+        price = Decimal(str(value))
+    except Exception:
+        return None
+    if price == 0:
+        return None
+    return price
+
+
 class BinancePerpetualDerivative(PerpetualDerivativePyBase):
     web_utils = web_utils
     SHORT_POLL_INTERVAL = 5.0
@@ -627,7 +645,9 @@ class BinancePerpetualDerivative(PerpetualDerivativePyBase):
                     unrealized_pnl=unrealized_pnl,
                     entry_price=entry_price,
                     amount=amount,
-                    leverage=leverage
+                    leverage=leverage,
+                    liquidation_price=_optional_price(position.get("liquidationPrice")),
+                    mark_price=_optional_price(position.get("markPrice")),
                 )
                 self._perpetual_trading.set_position(pos_key, _position)
             else:

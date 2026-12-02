@@ -10,13 +10,19 @@ class Position:
                  unrealized_pnl: Decimal,
                  entry_price: Decimal,
                  amount: Decimal,
-                 leverage: Decimal):
+                 leverage: Decimal,
+                 liquidation_price: Decimal = None,
+                 mark_price: Decimal = None):
         self._trading_pair = trading_pair
         self._position_side = position_side
         self._unrealized_pnl = unrealized_pnl
         self._entry_price = entry_price
         self._amount = amount
         self._leverage = leverage
+        # Binance sends "0" when it has no liquidation price. Callers pass None
+        # for that, so a missing price stays missing rather than reading as zero.
+        self._liquidation_price = liquidation_price
+        self._mark_price = mark_price
 
     def __repr__(self) -> str:
         return (
@@ -26,7 +32,9 @@ class Position:
             f" unrealized_pnl={self._unrealized_pnl},"
             f" entry_price={self._entry_price},"
             f" amount={self._amount},"
-            f" leverage={self._leverage}"
+            f" leverage={self._leverage},"
+            f" liquidation_price={self._liquidation_price},"
+            f" mark_price={self._mark_price}"
             f")"
         )
 
@@ -54,14 +62,31 @@ class Position:
     def leverage(self) -> Decimal:
         return self._leverage
 
+    @property
+    def liquidation_price(self) -> Decimal:
+        return self._liquidation_price
+
+    @property
+    def mark_price(self) -> Decimal:
+        return self._mark_price
+
     def update_position(self,
                         position_side: PositionSide = None,
                         unrealized_pnl: Decimal = None,
                         entry_price: Decimal = None,
                         amount: Decimal = None,
-                        leverage: Decimal = None):
+                        leverage: Decimal = None,
+                        liquidation_price: Decimal = None,
+                        mark_price: Decimal = None):
         self._position_side = position_side if position_side is not None else self._position_side
         self._unrealized_pnl = unrealized_pnl if unrealized_pnl is not None else self._unrealized_pnl
         self._entry_price = entry_price if entry_price is not None else self._entry_price
         self._amount = amount if amount is not None else self._amount
         self._leverage = leverage if leverage is not None else self._leverage
+        # A websocket account update has no liquidation or mark. Leaving the
+        # previous REST value in place is what keeps the price from blinking out
+        # between polls.
+        if liquidation_price is not None:
+            self._liquidation_price = liquidation_price
+        if mark_price is not None:
+            self._mark_price = mark_price
