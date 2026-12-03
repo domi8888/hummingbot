@@ -237,6 +237,7 @@ class ExecutorOrchestrator:
         self.cached_performance = {}
         self.initial_positions_by_controller = initial_positions_by_controller or {}
         self._initial_positions_initialized = False
+        self._blocked_controllers = set()
         self._initialize_cached_performance()
 
     def _initialize_cached_performance(self):
@@ -331,6 +332,26 @@ class ExecutorOrchestrator:
             return
         self._initial_positions_initialized = True
         self._create_initial_positions()
+
+    def is_controller_blocked(self, controller_id: str) -> bool:
+        """True when startup takeover could not establish the inventory and trading must stay paused."""
+        return controller_id in self._blocked_controllers
+
+    def _block_controller(self, controller_id: str, reason: str):
+        if controller_id in self._blocked_controllers:
+            return
+        self._blocked_controllers.add(controller_id)
+        if controller_id not in self.cached_performance:
+            self.cached_performance[controller_id] = PerformanceReport()
+            self.active_executors[controller_id] = []
+            self.positions_held[controller_id] = []
+        self.logger().error(
+            f"Trading paused for controller {controller_id}: {reason}. No new executors "
+            f"will be created until the bot is redeployed and the position is confirmed."
+        )
+
+    def _has_initial_positions_fallback(self, controller_id: str) -> bool:
+        return bool(self.initial_positions_by_controller.get(controller_id))
 
     async def initialize_initial_positions_async(self):
         """
@@ -432,6 +453,12 @@ class ExecutorOrchestrator:
             if not (isinstance(connector_name, str) and isinstance(trading_pair, str)):
                 continue
             if connector_name in unavailable_connectors:
+                if not self._has_initial_positions_fallback(controller_id):
+                    self._block_controller(
+                        controller_id,
+                        f"could not refresh {connector_name} positions and no "
+                        f"initial_positions fallback is configured",
+                    )
                 continue
 
             connector = self._get_connector(connector_name)
@@ -444,6 +471,12 @@ class ExecutorOrchestrator:
                 self.logger().warning(
                     f"Could not read {connector_name}.{trading_pair} position from the exchange: {e}"
                 )
+                if not self._has_initial_positions_fallback(controller_id):
+                    self._block_controller(
+                        controller_id,
+                        f"could not read {connector_name}.{trading_pair} and no "
+                        f"initial_positions fallback is configured: {e}",
+                    )
                 continue
 
             # From here on the exchange answered, so the YAML override must not be used:
@@ -696,6 +729,10 @@ class ExecutorOrchestrator:
         if controller_id is None:
             self.logger().error(f"Received action with controller_id=None: {action}. "
                                 "Check that the controller config has a valid 'id' field.")
+            return
+        if isinstance(action, CreateExecutorAction) and controller_id in self._blocked_controllers:
+            # Startup takeover could not establish the inventory; opening a new executor here
+            # would treat existing holdings as zero and keep adding to an unknown position.
             return
         if controller_id not in self.cached_performance:
             self.active_executors[controller_id] = []

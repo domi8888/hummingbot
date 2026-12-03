@@ -948,6 +948,50 @@ class TestExecutorOrchestrator(unittest.TestCase):
         self.assertEqual(positions[0].avg_entry_price, Decimal("230"))
         # The exchange never answered, so the takeover fields must be left alone.
         self.assertEqual(config.initial_positions, ["keep"])
+        self.assertFalse(orchestrator.is_controller_blocked("test_controller"))
+
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_async_refresh_failure_without_yaml_blocks_controller(self, markets_recorder_mock: MagicMock):
+        """No exchange answer and no YAML fallback must pause the controller instead of buying blind."""
+        markets_recorder_mock.return_value = MagicMock(spec=MarketsRecorder)
+        markets_recorder_mock.get_all_executors = MagicMock(return_value=[])
+        markets_recorder_mock.get_all_positions = MagicMock(return_value=[])
+
+        class FailingPerpConnector(PerpetualTrading):
+            def __init__(self):
+                super().__init__(["BTC-USDC"])
+
+            async def _update_positions(self):
+                raise ConnectionError("binance unreachable")
+
+        self.mock_strategy.connectors = {"binance_perpetual": FailingPerpConnector()}
+        config = SimpleNamespace(connector_name="binance_perpetual", trading_pair="BTC-USDC")
+        self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}
+
+        orchestrator = ExecutorOrchestrator(strategy=self.mock_strategy)
+        asyncio.run(orchestrator.initialize_initial_positions_async())
+
+        self.assertTrue(orchestrator.is_controller_blocked("test_controller"))
+        self.assertEqual(orchestrator.positions_held["test_controller"], [])
+
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_create_action_is_dropped_for_blocked_controller(self, markets_recorder_mock: MagicMock):
+        """A blocked controller's create actions must never reach the exchange."""
+        markets_recorder_mock.return_value = MagicMock(spec=MarketsRecorder)
+        markets_recorder_mock.get_all_executors = MagicMock(return_value=[])
+        markets_recorder_mock.get_all_positions = MagicMock(return_value=[])
+
+        self.mock_strategy.connectors = {}
+        self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=None)}
+        orchestrator = ExecutorOrchestrator(strategy=self.mock_strategy)
+        orchestrator._block_controller("test_controller", "position refresh failed")
+
+        with patch.object(orchestrator, "create_executor") as create_executor_mock:
+            orchestrator.execute_action(CreateExecutorAction.model_construct(
+                controller_id="test_controller", executor_config=MagicMock()
+            ))
+
+        create_executor_mock.assert_not_called()
 
     def test_get_all_reports_with_done_position_hold_executors(self):
         """Test get_all_reports with executors that need position updates"""
