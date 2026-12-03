@@ -357,8 +357,8 @@ class ExecutorOrchestrator:
         """
         Refresh perpetual positions from the exchange, then adopt what is actually open.
 
-        Restart takeover used to require hand-editing ``initial_positions`` and
-        ``assumed_entry_price`` in the controller YAML. The exchange is the only source
+        Restart takeover used to require hand-editing ``initial_positions`` in the
+        controller YAML. The exchange is the only source
         of truth for both the amount and the entry price, so pull it once here.
         """
         if self._initial_positions_initialized:
@@ -494,8 +494,6 @@ class ExecutorOrchestrator:
                 # Drop the stale takeover fields so nothing can recreate a phantom position.
                 if hasattr(config, "initial_positions"):
                     config.initial_positions = []
-                if hasattr(config, "assumed_entry_price"):
-                    config.assumed_entry_price = Decimal("0")
                 continue
 
             try:
@@ -525,8 +523,6 @@ class ExecutorOrchestrator:
             # fields must not override them with old YAML values.
             if hasattr(config, "initial_positions"):
                 config.initial_positions = []
-            if hasattr(config, "assumed_entry_price"):
-                config.assumed_entry_price = Decimal("0")
 
             self.logger().info(
                 f"Created initial position for controller {controller_id} from exchange: "

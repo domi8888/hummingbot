@@ -63,14 +63,6 @@ class PMMisterConfig(ControllerConfigBase):
     max_active_executors_by_level: Optional[int] = Field(default=4, json_schema_extra={"is_updatable": True})
     tick_mode: bool = Field(default=False, json_schema_extra={"is_updatable": True})
     position_profit_protection: bool = Field(default=False, json_schema_extra={"is_updatable": True})
-    # Cost basis override for a position this bot did not build itself (restart takeover).
-    # initial_positions carries amount and side but no price, so the tracked position's
-    # avg_entry_price would otherwise be the mid at startup. When set (> 0):
-    #   - position_profit_protection measures against it, so the ladder stops selling below it
-    #   - accumulation executors get their take_profit floored at it, so a 0.2% scalp cannot
-    #     sell under the cost line either
-    # 0 = off, use the tracked position's own average (unchanged behaviour).
-    assumed_entry_price: Decimal = Field(default=Decimal("0"), ge=0, json_schema_extra={"is_updatable": True})
     min_skew: Decimal = Field(default=Decimal("1.0"), json_schema_extra={"is_updatable": True})
     global_take_profit: Decimal = Field(default=Decimal("0.03"), json_schema_extra={"is_updatable": True})
     global_stop_loss: Decimal = Field(default=Decimal("0.05"), json_schema_extra={"is_updatable": True})
@@ -859,8 +851,6 @@ class PMMister(ControllerBase):
             current_base_pct = abs(position_held.amount_quote) / self.config.total_amount_quote
             deviation = (target_position - abs(position_held.amount_quote)) / target_position
             breakeven_price = position_held.breakeven_price
-            if self.config.assumed_entry_price > 0:
-                breakeven_price = self.config.assumed_entry_price
             position_amount = position_held.amount
             position_cum_fees = position_held.cum_fees_quote
             position_realized_pnl = position_held.realized_pnl_quote
@@ -1099,8 +1089,7 @@ class PMMister(ControllerBase):
         if breakeven_price and breakeven_price > 0 and self._is_accumulation_side(trade_type) and price > 0:
             # Floor the take profit at the actual cost line. entry * (1 + tp) landing below
             # breakeven would mean the scalp sells the lot under water relative to what the
-            # position actually cost. breakeven already honours assumed_entry_price when set,
-            # so this works for both exchange-adopted and YAML-fallback takeovers.
+            # position actually cost.
             required_tp = breakeven_price / price - 1
             if required_tp > (triple_barrier_config.take_profit or Decimal("0")):
                 triple_barrier_config = triple_barrier_config.model_copy(update={"take_profit": required_tp})

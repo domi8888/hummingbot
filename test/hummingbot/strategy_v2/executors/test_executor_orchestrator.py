@@ -668,7 +668,7 @@ class TestExecutorOrchestrator(unittest.TestCase):
 
     @patch.object(MarketsRecorder, "get_instance")
     def test_initial_positions_adopted_from_exchange(self, markets_recorder_mock: MagicMock):
-        """The exchange position wins over stale YAML overrides and over assumed_entry_price."""
+        """The exchange position wins over stale YAML overrides."""
         markets_recorder_mock.return_value = MagicMock(spec=MarketsRecorder)
         markets_recorder_mock.get_all_executors = MagicMock(return_value=[])
         markets_recorder_mock.get_all_positions = MagicMock(return_value=[])
@@ -686,7 +686,6 @@ class TestExecutorOrchestrator(unittest.TestCase):
         config = SimpleNamespace(
             connector_name="binance_perpetual",
             trading_pair="BTC-USDC",
-            assumed_entry_price=Decimal("57967.04"),
         )
         self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}
 
@@ -711,7 +710,6 @@ class TestExecutorOrchestrator(unittest.TestCase):
         self.assertEqual(len(positions), 1)
         self.assertEqual(positions[0].net_amount_base, Decimal("0.037"))
         self.assertEqual(positions[0].avg_entry_price, Decimal("57967.04"))
-        self.assertEqual(config.assumed_entry_price, Decimal("0"))
 
     @patch.object(MarketsRecorder, "get_instance")
     def test_exchange_flat_ignores_stale_initial_positions(self, markets_recorder_mock: MagicMock):
@@ -726,7 +724,6 @@ class TestExecutorOrchestrator(unittest.TestCase):
         config = SimpleNamespace(
             connector_name="binance_perpetual",
             trading_pair="BTC-USDC",
-            assumed_entry_price=Decimal("57967.04"),
             initial_positions=["stale"],
         )
         self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}
@@ -750,7 +747,6 @@ class TestExecutorOrchestrator(unittest.TestCase):
 
         self.assertEqual(orchestrator.positions_held["test_controller"], [])
         self.assertEqual(config.initial_positions, [])
-        self.assertEqual(config.assumed_entry_price, Decimal("0"))
 
     @patch.object(MarketsRecorder, "get_instance")
     def test_exchange_position_replaces_stale_db_position(self, markets_recorder_mock: MagicMock):
@@ -808,7 +804,6 @@ class TestExecutorOrchestrator(unittest.TestCase):
         config = SimpleNamespace(
             connector_name="binance_perpetual",
             trading_pair="BTC-USDC",
-            assumed_entry_price=Decimal("0"),
         )
         self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}
 
@@ -920,7 +915,6 @@ class TestExecutorOrchestrator(unittest.TestCase):
         config = SimpleNamespace(
             connector_name="binance_perpetual",
             trading_pair="BTC-USDC",
-            assumed_entry_price=Decimal("0"),
             initial_positions=["keep"],
         )
         self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}

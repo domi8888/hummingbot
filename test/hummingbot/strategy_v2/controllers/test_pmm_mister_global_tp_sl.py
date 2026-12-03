@@ -230,9 +230,8 @@ class TestPMMisterGlobalCloseCooldown(TestCase):
 class TestPMMisterTakeProfitCostFloor(TestCase):
     """Accumulation-side take profit must never land under the real cost line.
 
-    The floor reads processed_data["breakeven_price"] instead of
-    config.assumed_entry_price, because exchange takeover zeroes the latter while
-    breakeven already carries the adopted exchange average.
+    The floor reads processed_data["breakeven_price"], which carries the adopted
+    exchange average after startup takeover.
     """
 
     def _make_controller(self) -> PMMister:
