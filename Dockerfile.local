@@ -6,7 +6,10 @@
 # 改过的模块。
 #
 # 新增引擎改动时，把对应文件加一行 COPY。
-FROM hummingbot/hummingbot:latest
+#
+# 必须 FROM :official，不能 FROM :latest。:latest 是部署别名，构建后会被指到
+# 自建镜像；如果拿它当基础，下一次构建就会在已打补丁的镜像上再叠一层。
+FROM hummingbot/hummingbot:official
 
 COPY hummingbot/strategy_v2/executors/executor_orchestrator.py \
      /home/hummingbot/hummingbot/strategy_v2/executors/executor_orchestrator.py
