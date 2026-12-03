@@ -727,6 +727,7 @@ class TestExecutorOrchestrator(unittest.TestCase):
             connector_name="binance_perpetual",
             trading_pair="BTC-USDC",
             assumed_entry_price=Decimal("57967.04"),
+            initial_positions=["stale"],
         )
         self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}
 
@@ -748,6 +749,205 @@ class TestExecutorOrchestrator(unittest.TestCase):
         orchestrator.initialize_initial_positions()
 
         self.assertEqual(orchestrator.positions_held["test_controller"], [])
+        self.assertEqual(config.initial_positions, [])
+        self.assertEqual(config.assumed_entry_price, Decimal("0"))
+
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_exchange_position_replaces_stale_db_position(self, markets_recorder_mock: MagicMock):
+        """A position restored from the local DB must be replaced, not duplicated."""
+        db_position = Position(
+            id="db_pos1", timestamp=1234, controller_id="test_controller",
+            connector_name="binance_perpetual", trading_pair="BTC-USDC",
+            side=TradeType.BUY.name, amount=Decimal("0.015"),
+            breakeven_price=Decimal("56000"), unrealized_pnl_quote=Decimal("0"),
+            realized_pnl_quote=Decimal("0"), cum_fees_quote=Decimal("0"),
+            volume_traded_quote=Decimal("0"),
+        )
+        recorder = MagicMock(spec=MarketsRecorder)
+        recorder.get_all_executors.return_value = []
+        recorder.get_all_positions.return_value = [db_position]
+        markets_recorder_mock.return_value = recorder
+
+        connector = MagicMock(spec=PerpetualTrading)
+        connector.get_position.return_value = DerivativePosition(
+            trading_pair="BTC-USDC",
+            position_side=PositionSide.LONG,
+            unrealized_pnl=Decimal("12"),
+            entry_price=Decimal("57967.04"),
+            amount=Decimal("0.037"),
+            leverage=Decimal("2"),
+        )
+        self.mock_strategy.connectors = {"binance_perpetual": connector}
+        self.mock_strategy.markets = {"binance_perpetual": {"BTC-USDC"}}
+        config = SimpleNamespace(connector_name="binance_perpetual", trading_pair="BTC-USDC")
+        self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}
+
+        orchestrator = ExecutorOrchestrator(strategy=self.mock_strategy)
+        self.assertEqual(len(orchestrator.positions_held["test_controller"]), 1)
+        self.assertEqual(
+            orchestrator.positions_held["test_controller"][0].net_amount_base, Decimal("0.015")
+        )
+
+        orchestrator.initialize_initial_positions()
+
+        positions = orchestrator.positions_held["test_controller"]
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(positions[0].net_amount_base, Decimal("0.037"))
+        self.assertEqual(positions[0].avg_entry_price, Decimal("57967.04"))
+
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_exchange_position_read_failure_falls_back_to_yaml(self, markets_recorder_mock: MagicMock):
+        """HEDGE mode raises in get_position(); the YAML fallback must still work."""
+        markets_recorder_mock.return_value = MagicMock(spec=MarketsRecorder)
+        markets_recorder_mock.get_all_executors = MagicMock(return_value=[])
+        markets_recorder_mock.get_all_positions = MagicMock(return_value=[])
+
+        connector = MagicMock(spec=PerpetualTrading)
+        connector.get_position.side_effect = AttributeError("side is None in HEDGE mode")
+        self.mock_strategy.connectors = {"binance_perpetual": connector}
+        config = SimpleNamespace(
+            connector_name="binance_perpetual",
+            trading_pair="BTC-USDC",
+            assumed_entry_price=Decimal("0"),
+        )
+        self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}
+
+        from hummingbot.strategy_v2.models.position_config import InitialPositionConfig
+        fallback = {
+            "test_controller": [
+                InitialPositionConfig(
+                    connector_name="binance_perpetual",
+                    trading_pair="BTC-USDC",
+                    amount=Decimal("0.01"),
+                    side=TradeType.BUY,
+                )
+            ]
+        }
+        orchestrator = ExecutorOrchestrator(
+            strategy=self.mock_strategy, initial_positions_by_controller=fallback
+        )
+
+        orchestrator.initialize_initial_positions()
+
+        positions = orchestrator.positions_held["test_controller"]
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(positions[0].net_amount_base, Decimal("0.01"))
+        self.assertEqual(positions[0].avg_entry_price, Decimal("230"))
+
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_short_exchange_position_is_adopted(self, markets_recorder_mock: MagicMock):
+        """A negative exchange amount becomes a SELL PositionHold with a positive base size."""
+        markets_recorder_mock.return_value = MagicMock(spec=MarketsRecorder)
+        markets_recorder_mock.get_all_executors = MagicMock(return_value=[])
+        markets_recorder_mock.get_all_positions = MagicMock(return_value=[])
+
+        connector = MagicMock(spec=PerpetualTrading)
+        connector.get_position.return_value = DerivativePosition(
+            trading_pair="BTC-USDC",
+            position_side=PositionSide.SHORT,
+            unrealized_pnl=Decimal("-5"),
+            entry_price=Decimal("61000"),
+            amount=Decimal("-0.02"),
+            leverage=Decimal("2"),
+        )
+        self.mock_strategy.connectors = {"binance_perpetual": connector}
+        config = SimpleNamespace(connector_name="binance_perpetual", trading_pair="BTC-USDC")
+        self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}
+
+        orchestrator = ExecutorOrchestrator(strategy=self.mock_strategy)
+        orchestrator.initialize_initial_positions()
+
+        positions = orchestrator.positions_held["test_controller"]
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(positions[0].side, TradeType.SELL)
+        self.assertEqual(positions[0].net_amount_base, Decimal("-0.02"))
+        self.assertEqual(positions[0].sell_amount_base, Decimal("0.02"))
+        self.assertEqual(positions[0].avg_entry_price, Decimal("61000"))
+
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_async_initialization_refreshes_before_adoption(self, markets_recorder_mock: MagicMock):
+        """The async path must call _update_positions() before reading the cached position."""
+        markets_recorder_mock.return_value = MagicMock(spec=MarketsRecorder)
+        markets_recorder_mock.get_all_executors = MagicMock(return_value=[])
+        markets_recorder_mock.get_all_positions = MagicMock(return_value=[])
+
+        class FakePerpConnector(PerpetualTrading):
+            def __init__(self):
+                super().__init__(["BTC-USDC"])
+                self.refresh_count = 0
+
+            async def _update_positions(self):
+                self.refresh_count += 1
+                self.set_position("BTC-USDC", DerivativePosition(
+                    trading_pair="BTC-USDC",
+                    position_side=PositionSide.LONG,
+                    unrealized_pnl=Decimal("0"),
+                    entry_price=Decimal("58000"),
+                    amount=Decimal("0.05"),
+                    leverage=Decimal("2"),
+                ))
+
+        connector = FakePerpConnector()
+        self.mock_strategy.connectors = {"binance_perpetual": connector}
+        config = SimpleNamespace(connector_name="binance_perpetual", trading_pair="BTC-USDC")
+        self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}
+
+        orchestrator = ExecutorOrchestrator(strategy=self.mock_strategy)
+        asyncio.run(orchestrator.initialize_initial_positions_async())
+
+        self.assertEqual(connector.refresh_count, 1)
+        positions = orchestrator.positions_held["test_controller"]
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(positions[0].net_amount_base, Decimal("0.05"))
+        self.assertEqual(positions[0].avg_entry_price, Decimal("58000"))
+
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_async_refresh_failure_falls_back_to_yaml(self, markets_recorder_mock: MagicMock):
+        """A failed REST refresh must not make an empty cache look like a flat account."""
+        markets_recorder_mock.return_value = MagicMock(spec=MarketsRecorder)
+        markets_recorder_mock.get_all_executors = MagicMock(return_value=[])
+        markets_recorder_mock.get_all_positions = MagicMock(return_value=[])
+
+        class FailingPerpConnector(PerpetualTrading):
+            def __init__(self):
+                super().__init__(["BTC-USDC"])
+
+            async def _update_positions(self):
+                raise ConnectionError("binance unreachable")
+
+        connector = FailingPerpConnector()
+        self.mock_strategy.connectors = {"binance_perpetual": connector}
+        config = SimpleNamespace(
+            connector_name="binance_perpetual",
+            trading_pair="BTC-USDC",
+            assumed_entry_price=Decimal("0"),
+            initial_positions=["keep"],
+        )
+        self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}
+
+        from hummingbot.strategy_v2.models.position_config import InitialPositionConfig
+        fallback = {
+            "test_controller": [
+                InitialPositionConfig(
+                    connector_name="binance_perpetual",
+                    trading_pair="BTC-USDC",
+                    amount=Decimal("0.02"),
+                    side=TradeType.BUY,
+                )
+            ]
+        }
+        orchestrator = ExecutorOrchestrator(
+            strategy=self.mock_strategy, initial_positions_by_controller=fallback
+        )
+
+        asyncio.run(orchestrator.initialize_initial_positions_async())
+
+        positions = orchestrator.positions_held["test_controller"]
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(positions[0].net_amount_base, Decimal("0.02"))
+        self.assertEqual(positions[0].avg_entry_price, Decimal("230"))
+        # The exchange never answered, so the takeover fields must be left alone.
+        self.assertEqual(config.initial_positions, ["keep"])
 
     def test_get_all_reports_with_done_position_hold_executors(self):
         """Test get_all_reports with executors that need position updates"""

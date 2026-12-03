@@ -343,14 +343,17 @@ class ExecutorOrchestrator:
         if self._initial_positions_initialized:
             return
         self._initial_positions_initialized = True
-        await self._refresh_exchange_positions()
-        self._create_initial_positions()
+        unavailable = await self._refresh_exchange_positions()
+        self._create_initial_positions(unavailable_connectors=unavailable)
 
-    async def _refresh_exchange_positions(self):
+    async def _refresh_exchange_positions(self) -> set:
         """
         Force one REST refresh per perpetual connector referenced by a controller.
         Without this the cached ``account_positions`` can still be empty on the first
         ready tick, which would be indistinguishable from a flat account.
+
+        Returns the connectors that could not be refreshed. Their cache is not evidence
+        of anything, so the caller must not treat an empty cache as a flat account.
         """
         connectors = {}
         for controller in getattr(self.strategy, "controllers", {}).values():
@@ -362,17 +365,20 @@ class ExecutorOrchestrator:
                     connectors[connector_name] = connector
 
         if not connectors:
-            return
+            return set()
 
+        unavailable = set()
         results = await asyncio.gather(
             *(self._update_connector_positions(connector) for connector in connectors.values()),
             return_exceptions=True,
         )
         for connector_name, result in zip(connectors.keys(), results):
             if isinstance(result, BaseException):
+                unavailable.add(connector_name)
                 self.logger().warning(
                     f"Could not refresh {connector_name} positions before takeover: {result}"
                 )
+        return unavailable
 
     @staticmethod
     async def _update_connector_positions(connector):
@@ -411,11 +417,12 @@ class ExecutorOrchestrator:
         position_hold.avg_entry_price = price
         return position_hold
 
-    def _create_initial_positions(self):
+    def _create_initial_positions(self, unavailable_connectors: Optional[set] = None):
         """
         Adopt open positions from the exchange; fall back to YAML overrides only when
         the exchange cannot answer for a controller.
         """
+        unavailable_connectors = unavailable_connectors or set()
         synced_controllers = set()
 
         for controller_id, controller in getattr(self.strategy, "controllers", {}).items():
@@ -423,6 +430,8 @@ class ExecutorOrchestrator:
             connector_name = getattr(config, "connector_name", None)
             trading_pair = getattr(config, "trading_pair", None)
             if not (isinstance(connector_name, str) and isinstance(trading_pair, str)):
+                continue
+            if connector_name in unavailable_connectors:
                 continue
 
             connector = self._get_connector(connector_name)
