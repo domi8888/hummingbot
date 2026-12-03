@@ -63,6 +63,10 @@ class PMMisterConfig(ControllerConfigBase):
     max_active_executors_by_level: Optional[int] = Field(default=4, json_schema_extra={"is_updatable": True})
     tick_mode: bool = Field(default=False, json_schema_extra={"is_updatable": True})
     position_profit_protection: bool = Field(default=False, json_schema_extra={"is_updatable": True})
+    # False (default): the above-max force reduction also respects the cost line and will
+    # not sell below breakeven. True: restore the old behaviour, reducing a full inventory
+    # regardless of price.
+    force_reduce_below_breakeven: bool = Field(default=False, json_schema_extra={"is_updatable": True})
     min_skew: Decimal = Field(default=Decimal("1.0"), json_schema_extra={"is_updatable": True})
     global_take_profit: Decimal = Field(default=Decimal("0.03"), json_schema_extra={"is_updatable": True})
     global_stop_loss: Decimal = Field(default=Decimal("0.05"), json_schema_extra={"is_updatable": True})
@@ -1028,8 +1032,18 @@ class PMMister(ControllerBase):
         # Below min → only accumulate
         if current_pct < self.config.min_base_pct:
             return accumulation_levels
-        # Above max → only reduce
+        # Above max → only reduce, but keep the cost floor when protection is on
         elif current_pct > self.config.max_base_pct:
+            if self.config.position_profit_protection and not self.config.force_reduce_below_breakeven:
+                breakeven_price = self.processed_data.get("breakeven_price")
+                reference_price = self.processed_data["reference_price"]
+                if breakeven_price is not None and breakeven_price > 0:
+                    # SHORT reduces by buying: buying above breakeven realizes a loss
+                    if self.config.is_short and reference_price > breakeven_price:
+                        return []
+                    # LONG reduces by selling: selling below breakeven realizes a loss
+                    elif not self.config.is_short and reference_price < breakeven_price:
+                        return []
             return reduction_levels
 
         if self.config.position_profit_protection:

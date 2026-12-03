@@ -269,3 +269,70 @@ class TestPMMisterTakeProfitCostFloor(TestCase):
         cfg = controller.get_executor_config("buy_0", Decimal("56612"), Decimal("0.001"))
 
         self.assertEqual(cfg.triple_barrier_config.take_profit, controller.config.take_profit)
+
+
+class TestPMMisterMaxInventoryCostFloor(TestCase):
+    """Above max inventory must not force a sale below the cost line."""
+
+    def _make_controller(self, protection: bool = True, force_reduce: bool = False) -> PMMister:
+        config = PMMisterConfig(
+            id="test",
+            connector_name="binance_perpetual",
+            trading_pair="ETH-USDT",
+            min_base_pct=Decimal("0.3"),
+            max_base_pct=Decimal("0.7"),
+            target_base_pct=Decimal("0.5"),
+            sell_spreads=[0.001],
+            position_profit_protection=protection,
+            force_reduce_below_breakeven=force_reduce,
+        )
+        market_data_provider = MagicMock(spec=MarketDataProvider)
+        actions_queue = AsyncMock(spec=asyncio.Queue)
+        controller = PMMister(
+            config=config,
+            market_data_provider=market_data_provider,
+            actions_queue=actions_queue,
+        )
+        controller.executors_info = []
+        controller.positions_held = []
+        return controller
+
+    def test_above_max_below_breakeven_does_not_reduce(self):
+        controller = self._make_controller()
+        controller.processed_data = {
+            "current_base_pct": Decimal("0.8"),
+            "breakeven_price": Decimal("58000"),
+            "reference_price": Decimal("57000"),
+        }
+
+        self.assertEqual(controller._get_executable_levels(set()), [])
+
+    def test_above_max_above_breakeven_still_reduces(self):
+        controller = self._make_controller()
+        controller.processed_data = {
+            "current_base_pct": Decimal("0.8"),
+            "breakeven_price": Decimal("58000"),
+            "reference_price": Decimal("59000"),
+        }
+
+        self.assertEqual(controller._get_executable_levels(set()), ["sell_0"])
+
+    def test_above_max_without_protection_still_reduces(self):
+        controller = self._make_controller(protection=False)
+        controller.processed_data = {
+            "current_base_pct": Decimal("0.8"),
+            "breakeven_price": Decimal("58000"),
+            "reference_price": Decimal("57000"),
+        }
+
+        self.assertEqual(controller._get_executable_levels(set()), ["sell_0"])
+
+    def test_above_max_below_breakeven_force_reduces_when_enabled(self):
+        controller = self._make_controller(force_reduce=True)
+        controller.processed_data = {
+            "current_base_pct": Decimal("0.8"),
+            "breakeven_price": Decimal("58000"),
+            "reference_price": Decimal("57000"),
+        }
+
+        self.assertEqual(controller._get_executable_levels(set()), ["sell_0"])
