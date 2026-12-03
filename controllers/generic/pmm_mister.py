@@ -67,6 +67,9 @@ class PMMisterConfig(ControllerConfigBase):
     # not sell below breakeven. True: restore the old behaviour, reducing a full inventory
     # regardless of price.
     force_reduce_below_breakeven: bool = Field(default=False, json_schema_extra={"is_updatable": True})
+    # Cap the configured notional at a fraction of the available margin. 0 disables the cap.
+    # When > 0 and the balance cannot be read, no new executors are created.
+    margin_usage_pct: Decimal = Field(default=Decimal("0"), ge=0, le=1, json_schema_extra={"is_updatable": True})
     min_skew: Decimal = Field(default=Decimal("1.0"), json_schema_extra={"is_updatable": True})
     global_take_profit: Decimal = Field(default=Decimal("0.03"), json_schema_extra={"is_updatable": True})
     global_stop_loss: Decimal = Field(default=Decimal("0.05"), json_schema_extra={"is_updatable": True})
@@ -268,6 +271,8 @@ class PMMister(ControllerBase):
         self.order_history = []
         self.max_order_history = 20
         self.processed_data = {}
+        self._balance_cache: Optional[Tuple[float, Optional[Decimal]]] = None
+        self._last_balance_warning_ts: float = 0
         self._position_mode_verified = False
         self._global_close_phase: Optional[str] = None  # None | "stopping" | "closing"
         self._global_close_side: Optional[TradeType] = None  # Side of the position when TP/SL triggered
@@ -920,12 +925,49 @@ class PMMister(ControllerBase):
 
     # ── Create / stop proposals ───────────────────────────────────────────
 
+    def _get_available_notional(self) -> Optional[Decimal]:
+        """Notional the account can margin, or None if the balance cannot be read."""
+        now = self.market_data_provider.time()
+        if self._balance_cache is not None and now - self._balance_cache[0] < 30:
+            return self._balance_cache[1]
+        try:
+            connector = self.market_data_provider.get_connector(self.config.connector_name)
+            quote_asset = self.config.trading_pair.split("-")[1]
+            available = connector.get_available_balance(quote_asset)
+        except Exception as e:
+            self.logger().warning(f"Could not read {self.config.trading_pair} balance: {e}")
+            available = None
+        if available is None:
+            notional = None
+        else:
+            leverage = Decimal(self.config.leverage) if "perpetual" in self.config.connector_name else Decimal("1")
+            notional = Decimal(available) * leverage * self.config.margin_usage_pct
+        self._balance_cache = (now, notional)
+        return notional
+
+    def _warn_balance_unavailable(self):
+        now = self.market_data_provider.time()
+        if now - self._last_balance_warning_ts >= 60:
+            self._last_balance_warning_ts = now
+            self.logger().warning(
+                "Available balance is unreadable; skipping new executors until it recovers."
+            )
+
     def create_actions_proposal(self) -> List[ExecutorAction]:
         create_actions = []
 
         levels_to_execute = self.processed_data.get("levels_to_execute", [])
         if not levels_to_execute:
             return create_actions
+
+        balance_scale = Decimal("1")
+        if self.config.margin_usage_pct > 0:
+            available_notional = self._get_available_notional()
+            if available_notional is None or available_notional <= 0:
+                self._warn_balance_unavailable()
+                return create_actions
+            if self.config.total_amount_quote > 0:
+                balance_scale = min(Decimal("1"), available_notional / self.config.total_amount_quote)
 
         buy_spreads, buy_amounts_quote = self.config.get_spreads_and_amounts_in_quote(TradeType.BUY)
         sell_spreads, sell_amounts_quote = self.config.get_spreads_and_amounts_in_quote(TradeType.SELL)
@@ -944,6 +986,7 @@ class PMMister(ControllerBase):
                 spread_in_pct = Decimal(sell_spreads[level]) * Decimal(self.processed_data["spread_multiplier"])
                 amount_quote = Decimal(sell_amounts_quote[level])
 
+            amount_quote *= balance_scale
             skew = buy_skew if trade_type == TradeType.BUY else sell_skew
             side_multiplier = Decimal("-1") if trade_type == TradeType.BUY else Decimal("1")
             price = reference_price * (Decimal("1") + side_multiplier * spread_in_pct)

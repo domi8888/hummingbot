@@ -336,3 +336,65 @@ class TestPMMisterMaxInventoryCostFloor(TestCase):
         }
 
         self.assertEqual(controller._get_executable_levels(set()), ["sell_0"])
+
+
+class TestPMMisterBalanceScaledNotional(TestCase):
+    """New executors must be sized by the margin actually available."""
+
+    def _make_controller(self, balance, margin_usage_pct: Decimal = Decimal("0.9")) -> PMMister:
+        config = PMMisterConfig(
+            id="test",
+            connector_name="binance_perpetual",
+            trading_pair="BTC-USDC",
+            total_amount_quote=Decimal("1000"),
+            portfolio_allocation=Decimal("0.5"),
+            leverage=2,
+            margin_usage_pct=margin_usage_pct,
+            buy_spreads=[0.004],
+            buy_amounts_pct=[0.4],
+            sell_spreads=[0.001],
+            sell_amounts_pct=[0.6],
+        )
+        market_data_provider = MagicMock(spec=MarketDataProvider)
+        market_data_provider.time = MagicMock(return_value=1234)
+        market_data_provider.quantize_order_amount.side_effect = lambda c, p, a: a
+        connector = MagicMock()
+        connector.get_available_balance.return_value = balance
+        market_data_provider.get_connector.return_value = connector
+        actions_queue = AsyncMock(spec=asyncio.Queue)
+        controller = PMMister(
+            config=config,
+            market_data_provider=market_data_provider,
+            actions_queue=actions_queue,
+        )
+        controller.executors_info = []
+        controller.positions_held = []
+        return controller
+
+    def test_available_notional_uses_leverage_and_usage(self):
+        controller = self._make_controller(Decimal("300"))
+
+        self.assertEqual(controller._get_available_notional(), Decimal("540"))
+
+    def test_unreadable_balance_pauses_new_executors(self):
+        controller = self._make_controller(None)
+        controller.processed_data = {"levels_to_execute": ["buy_0"]}
+
+        self.assertEqual(controller.create_actions_proposal(), [])
+
+    def test_notional_is_scaled_down_to_available_margin(self):
+        controller = self._make_controller(Decimal("300"))
+        controller.processed_data = {
+            "levels_to_execute": ["buy_0"],
+            "reference_price": Decimal("100"),
+            "spread_multiplier": Decimal("1"),
+            "buy_skew": Decimal("1"),
+            "sell_skew": Decimal("1"),
+        }
+
+        actions = controller.create_actions_proposal()
+
+        self.assertEqual(len(actions), 1)
+        # 0.4 * 1000 * 0.5 = 200 configured notional, scaled by 540 / 1000
+        expected_amount = (Decimal("200") * Decimal("0.54")) / (Decimal("100") * (Decimal("1") - Decimal("0.004")))
+        self.assertAlmostEqual(float(actions[0].executor_config.amount), float(expected_amount), places=9)
