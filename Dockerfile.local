@@ -1,0 +1,14 @@
+# 自定义镜像：官方 Hummingbot + 本仓库的引擎补丁。
+#
+# 控制器源码由 hummingbot-api 在运行时挂载（bots/controllers -> /home/hummingbot/controllers），
+# 但引擎（hummingbot/strategy_v2/...、hummingbot/strategy/...）在镜像里。为了两个纯 Python
+# 文件重建整套 conda 环境既慢又容易引入版本漂移，这里保留官方镜像编译好的扩展，只替换
+# 改过的模块。
+#
+# 新增引擎改动时，把对应文件加一行 COPY。
+FROM hummingbot/hummingbot:latest
+
+COPY hummingbot/strategy_v2/executors/executor_orchestrator.py \
+     /home/hummingbot/hummingbot/strategy_v2/executors/executor_orchestrator.py
+COPY hummingbot/strategy/strategy_v2_base.py \
+     /home/hummingbot/hummingbot/strategy/strategy_v2_base.py

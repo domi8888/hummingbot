@@ -21,6 +21,7 @@ from hummingbot.core.clock import Clock
 from hummingbot.core.data_type.common import MarketDict, PositionMode
 from hummingbot.core.data_type.limit_order import LimitOrder
 from hummingbot.core.event.events import OrderType, PositionAction
+from hummingbot.core.utils.async_utils import safe_ensure_future
 from hummingbot.data_feed.candles_feed.data_types import CandlesConfig
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.exceptions import InvalidController
@@ -263,6 +264,9 @@ class StrategyV2Base(StrategyPyBase):
         super().__init__()
         self.connectors: Dict[str, ConnectorBase] = connectors
         self.ready_to_trade: bool = False
+        # Set to False while the one-shot exchange position takeover runs, so no executor
+        # is created against a still-empty position book.
+        self._initial_positions_ready: bool = True
         self.add_markets(list(connectors.values()))
         self.config = config
 
@@ -305,9 +309,25 @@ class StrategyV2Base(StrategyPyBase):
                 for con in [c for c in self.connectors.values() if not c.ready]:
                     self.logger().warning(f"{con.name} is not ready. Please wait...")
                 return
-            self.executor_orchestrator.initialize_initial_positions()
-        else:
-            self.on_tick()
+            if self.controllers:
+                # Refresh the exchange and adopt the real position before the first tick
+                # is allowed to create executors.
+                self._initial_positions_ready = False
+                safe_ensure_future(self._initialize_initial_positions_from_exchange())
+            return
+        if not self._initial_positions_ready:
+            return
+        self.on_tick()
+
+    async def _initialize_initial_positions_from_exchange(self):
+        try:
+            await self.executor_orchestrator.initialize_initial_positions_async()
+        except Exception as e:
+            self.logger().error(
+                f"Failed to adopt exchange positions on startup: {e}", exc_info=True
+            )
+        finally:
+            self._initial_positions_ready = True
 
     def on_tick(self):
         """

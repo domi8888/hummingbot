@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Dict, List, Optional
 
 from hummingbot.connector.markets_recorder import MarketsRecorder
+from hummingbot.connector.perpetual_trading import PerpetualTrading
 from hummingbot.core.data_type.common import PositionAction, PositionMode, PriceType, TradeType
 from hummingbot.logger import HummingbotLogger
 from hummingbot.model.position import Position
@@ -321,18 +322,180 @@ class ExecutorOrchestrator:
         """
         Initialize initial positions from config overrides.
         Must be called after connectors are ready (order books available).
+
+        This synchronous entry point uses the connectors' cached position state; the
+        strategy calls :meth:`initialize_initial_positions_async` so the exchange is
+        refreshed before the takeover.
         """
         if self._initial_positions_initialized:
             return
         self._initial_positions_initialized = True
         self._create_initial_positions()
 
+    async def initialize_initial_positions_async(self):
+        """
+        Refresh perpetual positions from the exchange, then adopt what is actually open.
+
+        Restart takeover used to require hand-editing ``initial_positions`` and
+        ``assumed_entry_price`` in the controller YAML. The exchange is the only source
+        of truth for both the amount and the entry price, so pull it once here.
+        """
+        if self._initial_positions_initialized:
+            return
+        self._initial_positions_initialized = True
+        await self._refresh_exchange_positions()
+        self._create_initial_positions()
+
+    async def _refresh_exchange_positions(self):
+        """
+        Force one REST refresh per perpetual connector referenced by a controller.
+        Without this the cached ``account_positions`` can still be empty on the first
+        ready tick, which would be indistinguishable from a flat account.
+        """
+        connectors = {}
+        for controller in getattr(self.strategy, "controllers", {}).values():
+            config = getattr(controller, "config", None)
+            connector_name = getattr(config, "connector_name", None)
+            if isinstance(connector_name, str):
+                connector = self._get_connector(connector_name)
+                if isinstance(connector, PerpetualTrading):
+                    connectors[connector_name] = connector
+
+        if not connectors:
+            return
+
+        results = await asyncio.gather(
+            *(self._update_connector_positions(connector) for connector in connectors.values()),
+            return_exceptions=True,
+        )
+        for connector_name, result in zip(connectors.keys(), results):
+            if isinstance(result, BaseException):
+                self.logger().warning(
+                    f"Could not refresh {connector_name} positions before takeover: {result}"
+                )
+
+    @staticmethod
+    async def _update_connector_positions(connector):
+        update_positions = getattr(connector, "_update_positions", None)
+        if update_positions is not None:
+            await update_positions()
+
+    def _get_connector(self, connector_name: str):
+        connectors = getattr(self.strategy, "connectors", None) or {}
+        connector = connectors.get(connector_name) if hasattr(connectors, "get") else None
+        if connector is not None:
+            return connector
+        market_data_provider = getattr(self.strategy, "market_data_provider", None)
+        if market_data_provider is None:
+            return None
+        try:
+            return market_data_provider.get_connector(connector_name)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _build_exchange_position_hold(connector_name: str, trading_pair: str, amount: Decimal,
+                                      entry_price: Decimal, mid_price: Decimal) -> PositionHold:
+        side = TradeType.BUY if amount > 0 else TradeType.SELL
+        abs_amount = abs(amount)
+        price = entry_price if entry_price and entry_price > 0 else mid_price
+        position_hold = PositionHold(connector_name, trading_pair, side)
+        if side == TradeType.BUY:
+            position_hold.net_amount_base = abs_amount
+            position_hold.buy_amount_base = abs_amount
+            position_hold.buy_amount_quote = abs_amount * price
+        else:
+            position_hold.net_amount_base = -abs_amount
+            position_hold.sell_amount_base = abs_amount
+            position_hold.sell_amount_quote = abs_amount * price
+        position_hold.avg_entry_price = price
+        return position_hold
+
     def _create_initial_positions(self):
         """
-        Create initial positions from config overrides.
-        Quote amounts are calculated using current mid_price.
+        Adopt open positions from the exchange; fall back to YAML overrides only when
+        the exchange cannot answer for a controller.
         """
+        synced_controllers = set()
+
+        for controller_id, controller in getattr(self.strategy, "controllers", {}).items():
+            config = getattr(controller, "config", None)
+            connector_name = getattr(config, "connector_name", None)
+            trading_pair = getattr(config, "trading_pair", None)
+            if not (isinstance(connector_name, str) and isinstance(trading_pair, str)):
+                continue
+
+            connector = self._get_connector(connector_name)
+            if not isinstance(connector, PerpetualTrading):
+                continue
+
+            try:
+                position = connector.get_position(trading_pair)
+            except Exception as e:
+                self.logger().warning(
+                    f"Could not read {connector_name}.{trading_pair} position from the exchange: {e}"
+                )
+                continue
+
+            # From here on the exchange answered, so the YAML override must not be used:
+            # it is exactly the stale number this sync exists to remove.
+            synced_controllers.add(controller_id)
+            if controller_id not in self.positions_held:
+                self.positions_held[controller_id] = []
+
+            if position is None or position.amount == 0:
+                if self.initial_positions_by_controller.get(controller_id):
+                    self.logger().warning(
+                        f"Ignoring initial_positions for controller {controller_id}: "
+                        f"{connector_name}.{trading_pair} is flat on the exchange"
+                    )
+                # Drop the stale takeover fields so nothing can recreate a phantom position.
+                if hasattr(config, "initial_positions"):
+                    config.initial_positions = []
+                if hasattr(config, "assumed_entry_price"):
+                    config.assumed_entry_price = Decimal("0")
+                continue
+
+            try:
+                mid_price = self.strategy.market_data_provider.get_price_by_type(
+                    connector_name, trading_pair, PriceType.MidPrice
+                )
+            except Exception:
+                mid_price = position.mark_price or position.entry_price
+            if mid_price is None or mid_price <= 0:
+                mid_price = position.entry_price
+
+            entry_price = position.entry_price if position.entry_price and position.entry_price > 0 else mid_price
+            position_hold = self._build_exchange_position_hold(
+                connector_name, trading_pair, position.amount, entry_price, mid_price
+            )
+
+            # Replace any position restored from the local DB for this pair. Local fills can
+            # be missed, so the exchange value is authoritative over the database too.
+            retained = [
+                held for held in self.positions_held[controller_id]
+                if not (held.connector_name == connector_name and held.trading_pair == trading_pair)
+            ]
+            retained.append(position_hold)
+            self.positions_held[controller_id] = retained
+
+            # The engine now tracks the real amount and cost basis, so the manual takeover
+            # fields must not override them with old YAML values.
+            if hasattr(config, "initial_positions"):
+                config.initial_positions = []
+            if hasattr(config, "assumed_entry_price"):
+                config.assumed_entry_price = Decimal("0")
+
+            self.logger().info(
+                f"Created initial position for controller {controller_id} from exchange: "
+                f"{abs(position.amount)} {position_hold.side.name} {trading_pair} on {connector_name} "
+                f"@ {entry_price}"
+            )
+
+        # Controllers whose exchange state could not be read keep the original YAML behaviour.
         for controller_id, initial_positions in self.initial_positions_by_controller.items():
+            if controller_id in synced_controllers:
+                continue
             if controller_id not in self.cached_performance:
                 self.cached_performance[controller_id] = PerformanceReport()
                 self.active_executors[controller_id] = []

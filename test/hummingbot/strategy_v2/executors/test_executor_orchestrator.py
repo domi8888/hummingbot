@@ -1,12 +1,15 @@
 import asyncio
 import unittest
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import MagicMock, PropertyMock, patch
 
+from hummingbot.connector.derivative.position import Position as DerivativePosition
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.connector.markets_recorder import MarketsRecorder
+from hummingbot.connector.perpetual_trading import PerpetualTrading
 from hummingbot.connector.trading_rule import TradingRule
-from hummingbot.core.data_type.common import TradeType
+from hummingbot.core.data_type.common import PositionSide, TradeType
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.model.position import Position
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
@@ -662,6 +665,89 @@ class TestExecutorOrchestrator(unittest.TestCase):
         btc_summary = btc_position.get_position_summary(Decimal("230"))
         self.assertEqual(btc_position.sell_amount_quote, Decimal("0.1") * Decimal("230"))
         self.assertEqual(btc_summary.breakeven_price, Decimal("230"))
+
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_initial_positions_adopted_from_exchange(self, markets_recorder_mock: MagicMock):
+        """The exchange position wins over stale YAML overrides and over assumed_entry_price."""
+        markets_recorder_mock.return_value = MagicMock(spec=MarketsRecorder)
+        markets_recorder_mock.get_all_executors = MagicMock(return_value=[])
+        markets_recorder_mock.get_all_positions = MagicMock(return_value=[])
+
+        connector = MagicMock(spec=PerpetualTrading)
+        connector.get_position.return_value = DerivativePosition(
+            trading_pair="BTC-USDC",
+            position_side=PositionSide.LONG,
+            unrealized_pnl=Decimal("12"),
+            entry_price=Decimal("57967.04"),
+            amount=Decimal("0.037"),
+            leverage=Decimal("2"),
+        )
+        self.mock_strategy.connectors = {"binance_perpetual": connector}
+        config = SimpleNamespace(
+            connector_name="binance_perpetual",
+            trading_pair="BTC-USDC",
+            assumed_entry_price=Decimal("57967.04"),
+        )
+        self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}
+
+        from hummingbot.strategy_v2.models.position_config import InitialPositionConfig
+        stale = {
+            "test_controller": [
+                InitialPositionConfig(
+                    connector_name="binance_perpetual",
+                    trading_pair="BTC-USDC",
+                    amount=Decimal("0.015"),
+                    side=TradeType.BUY,
+                )
+            ]
+        }
+        orchestrator = ExecutorOrchestrator(
+            strategy=self.mock_strategy, initial_positions_by_controller=stale
+        )
+
+        orchestrator.initialize_initial_positions()
+
+        positions = orchestrator.positions_held["test_controller"]
+        self.assertEqual(len(positions), 1)
+        self.assertEqual(positions[0].net_amount_base, Decimal("0.037"))
+        self.assertEqual(positions[0].avg_entry_price, Decimal("57967.04"))
+        self.assertEqual(config.assumed_entry_price, Decimal("0"))
+
+    @patch.object(MarketsRecorder, "get_instance")
+    def test_exchange_flat_ignores_stale_initial_positions(self, markets_recorder_mock: MagicMock):
+        """A confirmed flat exchange account must not recreate a phantom YAML position."""
+        markets_recorder_mock.return_value = MagicMock(spec=MarketsRecorder)
+        markets_recorder_mock.get_all_executors = MagicMock(return_value=[])
+        markets_recorder_mock.get_all_positions = MagicMock(return_value=[])
+
+        connector = MagicMock(spec=PerpetualTrading)
+        connector.get_position.return_value = None
+        self.mock_strategy.connectors = {"binance_perpetual": connector}
+        config = SimpleNamespace(
+            connector_name="binance_perpetual",
+            trading_pair="BTC-USDC",
+            assumed_entry_price=Decimal("57967.04"),
+        )
+        self.mock_strategy.controllers = {"test_controller": SimpleNamespace(config=config)}
+
+        from hummingbot.strategy_v2.models.position_config import InitialPositionConfig
+        stale = {
+            "test_controller": [
+                InitialPositionConfig(
+                    connector_name="binance_perpetual",
+                    trading_pair="BTC-USDC",
+                    amount=Decimal("0.037"),
+                    side=TradeType.BUY,
+                )
+            ]
+        }
+        orchestrator = ExecutorOrchestrator(
+            strategy=self.mock_strategy, initial_positions_by_controller=stale
+        )
+
+        orchestrator.initialize_initial_positions()
+
+        self.assertEqual(orchestrator.positions_held["test_controller"], [])
 
     def test_get_all_reports_with_done_position_hold_executors(self):
         """Test get_all_reports with executors that need position updates"""
