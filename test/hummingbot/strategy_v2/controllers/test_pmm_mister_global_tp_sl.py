@@ -225,3 +225,48 @@ class TestPMMisterGlobalCloseCooldown(TestCase):
         self.assertEqual(actions, [])
         self.assertTrue(controller._global_close_cooling_down)
         self.assertEqual(controller._global_close_retries, 0)
+
+
+class TestPMMisterTakeProfitCostFloor(TestCase):
+    """Accumulation-side take profit must never land under the real cost line.
+
+    The floor reads processed_data["breakeven_price"] instead of
+    config.assumed_entry_price, because exchange takeover zeroes the latter while
+    breakeven already carries the adopted exchange average.
+    """
+
+    def _make_controller(self) -> PMMister:
+        config = PMMisterConfig(
+            id="test",
+            connector_name="binance_perpetual",
+            trading_pair="ETH-USDT",
+        )
+        market_data_provider = MagicMock(spec=MarketDataProvider)
+        market_data_provider.time = MagicMock(return_value=1234)
+        actions_queue = AsyncMock(spec=asyncio.Queue)
+        controller = PMMister(
+            config=config,
+            market_data_provider=market_data_provider,
+            actions_queue=actions_queue,
+        )
+        controller.executors_info = []
+        controller.positions_held = []
+        controller.processed_data = {}
+        return controller
+
+    def test_take_profit_floored_at_processed_breakeven(self):
+        controller = self._make_controller()
+        controller.processed_data = {"breakeven_price": Decimal("57967.04")}
+
+        cfg = controller.get_executor_config("buy_0", Decimal("56612"), Decimal("0.001"))
+
+        expected_floor = Decimal("57967.04") / Decimal("56612") - 1
+        self.assertGreaterEqual(cfg.triple_barrier_config.take_profit, expected_floor)
+
+    def test_take_profit_unchanged_when_flat(self):
+        controller = self._make_controller()
+        controller.processed_data = {"breakeven_price": None}
+
+        cfg = controller.get_executor_config("buy_0", Decimal("56612"), Decimal("0.001"))
+
+        self.assertEqual(cfg.triple_barrier_config.take_profit, controller.config.take_profit)
